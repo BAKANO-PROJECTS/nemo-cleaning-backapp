@@ -24,6 +24,7 @@ function scopeFilter(user: SessionUser, query: any): Record<string, any> {
     if (query?.branch === "general") return { branch: null };
     return branchFilter(user, query?.branch);
   }
+  if (user.role === "assistant") return branchFilter(user, query?.branch);
   return { ...branchFilter(user, query?.branch), paidFrom: "petty_cash" };
 }
 
@@ -100,7 +101,7 @@ async function applyFields(target: any, body: any, user: SessionUser) {
     if (!body.employee) target.employee = null;
     else {
       const id = assertObjectId(body.employee, "el colaborador");
-      if (!(await User.exists({ _id: id }))) throw new CustomError("Colaborador no encontrado", 404);
+      if (!(await User.exists({ _id: id, ...(user.role === "assistant" ? { role: "operator", branches: { $in: user.branches } } : {}) }))) throw new CustomError("Colaborador no encontrado", 404);
       target.employee = id;
     }
   }
@@ -114,6 +115,7 @@ async function applyFields(target: any, body: any, user: SessionUser) {
       target.branch = id;
     }
   }
+  if (user.role === "assistant") assertBranchAccess(user, target.branch);
   if (user.role === "manager") {
     if (target.paidFrom && target.paidFrom !== "petty_cash")
       throw new CustomError("Solo puedes registrar gastos de caja menor", 403);
@@ -222,6 +224,7 @@ async function loadScoped(id: string, user: SessionUser) {
   assertObjectId(id, "el gasto");
   const expense = await Expense.findById(id);
   if (!expense) throw new CustomError("Gasto no encontrado", 404);
+  if (user.role === "assistant") assertBranchAccess(user, expense.branch);
   if (user.role === "manager") {
     if (expense.paidFrom !== "petty_cash")
       throw new CustomError("No tienes acceso a este gasto", 403);
