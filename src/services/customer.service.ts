@@ -14,7 +14,7 @@ import {
 } from "../utils/http";
 import { branchFilter } from "../utils/scope";
 
-export async function listCustomers(query: any) {
+export async function listCustomers(query: any, user: SessionUser) {
   const { page, limit, skip } = parsePage(query);
   const filter: Record<string, any> = {};
   if (query?.q) {
@@ -25,6 +25,7 @@ export async function listCustomers(query: any) {
     if (digits.length >= 4) filter.$or.push({ phone: new RegExp(digits.split("").join("\\D*")) });
   }
   if (query?.branch && isValidObjectId(String(query.branch))) filter.branch = String(query.branch);
+  if (user.role === "supervisor") Object.assign(filter, branchFilter(user, query?.branch));
   const [items, total] = await Promise.all([
     Customer.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     Customer.countDocuments(filter),
