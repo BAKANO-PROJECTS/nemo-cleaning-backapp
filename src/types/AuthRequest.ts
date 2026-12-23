@@ -1,6 +1,6 @@
 import { Request } from "express";
 
-export type Role = "admin" | "manager" | "operator";
+export type Role = (typeof import("../models/user.model").ROLES)[number];
 
 /**
  * Token del personal. Los emitidos antes del acceso por código no traen `type`;
