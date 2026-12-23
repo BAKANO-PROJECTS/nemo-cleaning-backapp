@@ -152,7 +152,7 @@ export function phoneRegex(phone: unknown): RegExp | null {
 async function upsertCustomer(
   raw: any,
   branchId: Types.ObjectId,
-  { strict, accountId }: { strict: boolean; accountId?: string },
+  { strict, accountId, user }: { strict: boolean; accountId?: string; user?: SessionUser },
 ) {
   // Con sesión de cliente el pedido va a su cuenta: manda el correo con el que ingresó.
   const account = accountId ? await Customer.findById(accountId) : null;
@@ -175,6 +175,7 @@ async function upsertCustomer(
     (phone ? await Customer.findOne({ phone }) : null) ??
     (byPhone ? await Customer.findOne({ phone: byPhone }).sort({ totalOrders: -1 }) : null);
   if (existing) {
+    if (user?.role === "supervisor" && existing.branch) assertBranchAccess(user, existing.branch);
     existing.name = name;
     if (email) existing.email = email;
     if (phone) existing.phone = phone;
@@ -186,12 +187,12 @@ async function upsertCustomer(
   return Customer.create({ name, email, phone, documentId, branch: branchId });
 }
 
-async function parseOperators(raw: unknown): Promise<Types.ObjectId[]> {
+async function parseOperators(raw: unknown, branch?: string): Promise<Types.ObjectId[]> {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new CustomError("operators debe ser una lista", 400);
   const ids = [...new Set(raw.map((o: any) => String(o?._id ?? o)))];
   if (ids.some((id) => !isValidObjectId(id))) throw new CustomError("Operador inválido", 400);
-  const count = await User.countDocuments({ _id: { $in: ids }, role: "operator", active: true });
+  const count = await User.countDocuments({ _id: { $in: ids }, role: "operator", active: true, ...(branch ? { branches: branch } : {}) });
   if (count !== ids.length) throw new CustomError("Algún operador no existe o está inactivo", 400);
   return ids.map((id) => new Types.ObjectId(id));
 }
@@ -350,7 +351,7 @@ export async function createBooking(body: any, opts: CreateOptions) {
     }
     status = body.status;
   }
-  const operators = isAdmin ? await parseOperators(body?.operators) : [];
+  const operators = isAdmin ? await parseOperators(body?.operators, opts.user?.role === "supervisor" ? branchId : undefined) : [];
   const invoice = parseInvoice(body?.invoice, { strict: !isAdmin });
   const location = parseLocation(body?.location);
   // En el panel el cliente puede venir elegido por su id (búsqueda por teléfono del pedido rápido).
@@ -359,6 +360,7 @@ export async function createBooking(body: any, opts: CreateOptions) {
   const customer = await upsertCustomer(body?.customer, branch._id as Types.ObjectId, {
     strict: !isAdmin,
     accountId: isAdmin ? pickedId : opts.customerId,
+    user: opts.user,
   });
   const address = str(body?.address, 300) || customer.address;
   if (!address && !isAdmin) throw new CustomError("Escribe la dirección del servicio", 400);
@@ -712,7 +714,7 @@ export async function updateAdminBooking(id: string, body: any, user: SessionUse
   }
   if (booking.discount > booking.subtotal)
     throw new CustomError("El descuento no puede superar el subtotal", 400);
-  booking.total = booking.subtotal - booking.discount;
+  if (user.role !== "supervisor") booking.total = booking.subtotal - booking.discount;
 
   const previous = { date: booking.date, time: booking.time };
   if (body?.date !== undefined || body?.time !== undefined) {
@@ -760,7 +762,7 @@ export async function updateAdminBooking(id: string, body: any, user: SessionUse
   let newOperators: string[] = [];
   if (body?.operators !== undefined) {
     const before = new Set(booking.operators.map(String));
-    const ops = await parseOperators(body.operators);
+    const ops = await parseOperators(body.operators, user.role === "supervisor" ? String(booking.branch) : undefined);
     newOperators = ops.map(String).filter((o) => !before.has(o));
     booking.operators = ops;
     notes.push(ops.length ? "Operadores asignados" : "Operadores retirados");
@@ -770,7 +772,7 @@ export async function updateAdminBooking(id: string, body: any, user: SessionUse
     historyEntry(by, rescheduled ? "rescheduled" : "updated", notes.join(". ") || "Reserva editada"),
   );
   await booking.save();
-  await recalculatePayments(booking._id);
+  if (user.role !== "supervisor") await recalculatePayments(booking._id);
 
   if (rescheduled) await sendRescheduled(String(booking._id), previous);
   if (newOperators.length) await sendOperatorAssigned(String(booking._id), newOperators);
@@ -784,6 +786,9 @@ export async function changeStatus(id: string, body: any, user: SessionUser) {
   const booking = await loadScoped(id, user);
   if (booking.status === status) return getAdminBooking(id, user);
   const note = str(body?.note, 500);
+  if (user.role === "supervisor" && status === "cancelled" &&
+      await Payment.exists({ booking: booking._id, provider: "payphone", status: "pending" }))
+    throw new CustomError("Gerencia debe revisar el pago pendiente antes de cancelar la reserva", 403);
   const previous = booking.status;
   booking.status = status;
   booking.history.push(
