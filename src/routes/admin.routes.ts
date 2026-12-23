@@ -1,3 +1,4 @@
+import * as supplyController from "../controllers/supply.controller";
 import express from "express";
 import * as bookingController from "../controllers/adminBooking.controller";
 import * as catalogController from "../controllers/adminCatalog.controller";
@@ -14,18 +15,25 @@ import { commercialRoutes, financeRoutes } from "./adminAccounting.routes";
 const router = express.Router();
 const staff = requireRoles("admin", "manager");
 const admin = requireRoles("admin");
-const any = requireRoles("admin", "manager", "operator");
+const scheduling = requireRoles("admin", "manager", "supervisor");
+const costs = requireRoles("admin", "manager", "assistant");
+const roster = requireRoles("admin", "manager", "assistant", "supervisor");
+const any = requireRoles("admin", "manager", "operator", "supervisor", "assistant");
+const supplies = requireRoles("admin", "dispatcher");
+router.get("/supplies", supplies, supplyController.report);
+router.post("/supplies", supplies, supplyController.dispatch);
+router.patch("/supplies/:id/void", supplies, supplyController.voidDispatch);
 
 router.get("/dashboard", staff, financeController.dashboard);
 
 // Pedidos y agenda
-router.get("/bookings", staff, bookingController.list);
-router.post("/bookings", staff, bookingController.create);
-router.get("/bookings/:id", staff, bookingController.detail);
-router.patch("/bookings/:id", staff, bookingController.update);
-router.patch("/bookings/:id/status", staff, bookingController.changeStatus);
+router.get("/bookings", scheduling, bookingController.list);
+router.post("/bookings", scheduling, bookingController.create);
+router.get("/bookings/:id", scheduling, bookingController.detail);
+router.patch("/bookings/:id", scheduling, bookingController.update);
+router.patch("/bookings/:id/status", scheduling, bookingController.changeStatus);
 router.post("/bookings/:id/payments", staff, bookingController.addPayment);
-router.get("/agenda", staff, bookingController.agenda);
+router.get("/agenda", scheduling, bookingController.agenda);
 router.get("/receivables", staff, bookingController.receivables);
 
 // Pagos y conciliación
@@ -33,9 +41,9 @@ router.get("/payments", staff, financeController.listPayments);
 router.patch("/payments/:id/review", staff, financeController.reviewPayment);
 
 // Gastos y reportes
-router.get("/expenses", staff, financeController.listExpenses);
-router.post("/expenses", staff, financeController.createExpense);
-router.patch("/expenses/:id", staff, financeController.updateExpense);
+router.get("/expenses", costs, financeController.listExpenses);
+router.post("/expenses", costs, financeController.createExpense);
+router.patch("/expenses/:id", costs, financeController.updateExpense);
 router.delete("/expenses/:id", staff, financeController.deleteExpense);
 router.get("/reports/income-statement", admin, financeController.incomeStatement);
 router.get("/reports/production", staff, financeController.production);
@@ -43,12 +51,12 @@ router.get("/reports/cash", staff, financeController.cash);
 
 // Catálogo, sucursales y configuración
 // Lectura también para el administrador de sucursal: "Registrar servicio" necesita el catálogo.
-router.get("/services", staff, catalogController.listServices);
+router.get("/services", scheduling, catalogController.listServices);
 router.post("/services", admin, catalogController.createService);
 router.get("/services/:id", admin, catalogController.getService);
 router.patch("/services/:id", admin, catalogController.updateService);
 router.delete("/services/:id", admin, catalogController.deleteService);
-router.get("/branches", staff, catalogController.listBranches);
+router.get("/branches", requireRoles("admin", "manager", "supervisor", "assistant", "dispatcher"), catalogController.listBranches);
 router.post("/branches", admin, catalogController.createBranch);
 router.get("/branches/:id", admin, catalogController.getBranch);
 router.patch("/branches/:id", admin, catalogController.updateBranch);
@@ -56,12 +64,12 @@ router.get("/settings", admin, catalogController.getSettings);
 router.patch("/settings", admin, catalogController.updateSettings);
 
 // Clientes y personal
-router.get("/customers", staff, peopleController.listCustomers);
+router.get("/customers", scheduling, peopleController.listCustomers);
 router.post("/customers", staff, peopleController.createCustomer);
 router.get("/customers/:id", staff, peopleController.getCustomer);
 router.patch("/customers/:id", staff, peopleController.updateCustomer);
 // El manager puede listar (solo lavadores de sus sucursales, lo filtra el service).
-router.get("/users", staff, peopleController.listUsers);
+router.get("/users", roster, peopleController.listUsers);
 router.post("/users", admin, peopleController.createUser);
 router.get("/users/:id", admin, peopleController.getUser);
 router.patch("/users/:id", admin, peopleController.updateUser);
