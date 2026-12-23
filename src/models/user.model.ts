@@ -1,6 +1,6 @@
 import mongoose, { Schema, Document, Types } from "mongoose";
 
-export const ROLES = ["admin", "manager", "operator"] as const;
+export const ROLES = ["admin", "manager", "supervisor", "assistant", "dispatcher", "operator"] as const;
 /** Cargos reales del Excel (Metas Mensuales / Nómina). */
 export const POSITIONS = ["supervisor", "base_assistant", "washer"] as const;
 
