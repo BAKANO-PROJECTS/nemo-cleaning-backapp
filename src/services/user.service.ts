@@ -76,7 +76,7 @@ async function parseBranches(raw: unknown): Promise<Types.ObjectId[]> {
 
 export async function listUsers(user: SessionUser, query: any) {
   const filter: Record<string, any> = {};
-  if (user.role === "manager") {
+  if (user.role !== "admin") {
     // El manager solo necesita a los lavadores de sus sucursales para asignarlos.
     filter.role = "operator";
     filter.branches = { $in: user.branches.map((b) => new Types.ObjectId(b)) };
@@ -84,7 +84,7 @@ export async function listUsers(user: SessionUser, query: any) {
     filter.role = String(query.role);
   }
   if (query?.branch && isValidObjectId(String(query.branch))) {
-    if (user.role === "manager" && !user.branches.includes(String(query.branch))) {
+    if (user.role !== "admin" && !user.branches.includes(String(query.branch))) {
       throw new CustomError("No tienes acceso a esta sucursal", 403);
     }
     filter.branches = new Types.ObjectId(String(query.branch));
@@ -96,6 +96,11 @@ export async function listUsers(user: SessionUser, query: any) {
     filter.$or = [{ name: re }, { email: re }, { phone: re }];
   }
   const users = await User.find(filter).select("+password").sort({ role: 1, name: 1 }).lean();
+  if (user.role === "assistant" || user.role === "supervisor") {
+    return users.map(({ _id, name, role, branches, active, color }) => ({
+      _id, name, role, active, color, branches: branches.map(String).filter((id) => user.branches.includes(id)),
+    }));
+  }
   return users.map(serializeUser);
 }
 
@@ -106,6 +111,11 @@ export async function getUser(id: string) {
   return serializeUser(u);
 }
 
+function checkAssignments(role: string, branches: unknown[]) {
+  if (["supervisor", "assistant", "dispatcher"].includes(role) && !branches.length)
+    throw new CustomError("Asigna al menos una sucursal a esta persona", 400);
+}
+
 export async function createUser(body: any) {
   const name = str(body?.name, 120);
   if (!name) throw new CustomError("El nombre es obligatorio", 400);
@@ -114,11 +124,12 @@ export async function createUser(body: any) {
   if (!(ROLES as readonly string[]).includes(role)) throw new CustomError("Rol inválido", 400);
   // Gerencia y administradores de sucursal entran al panel: sin correo no podrían.
   if (!email && role !== "operator")
-    throw new CustomError("Gerencia y administradores necesitan correo para entrar", 400);
+    throw new CustomError("Este rol necesita correo para entrar", 400);
   const extra: any = {};
   await applyStaffFields(extra, body);
   const color = body?.color && HEX.test(String(body.color)) ? String(body.color) : undefined;
   const branches = body?.branches !== undefined ? await parseBranches(body.branches) : [];
+  checkAssignments(role, branches);
   // Contraseña opcional al crear: sin ella entra con el código al correo.
   const password = body?.password ? hashPassword(checkPassword(body.password)) : undefined;
   if (password && !email) throw new CustomError("Para darle contraseña, la persona necesita correo", 400);
@@ -186,8 +197,9 @@ export async function updateUser(id: string, body: any, current: SessionUser) {
       throw new CustomError("No puedes desactivar tu propia cuenta", 400);
     user.active = Boolean(body.active);
   }
+  checkAssignments(user.role, user.branches);
   if (!user.email && user.role !== "operator")
-    throw new CustomError("Gerencia y administradores necesitan correo para entrar", 400);
+    throw new CustomError("Este rol necesita correo para entrar", 400);
   await user.save();
   return serializeUser(user);
 }
