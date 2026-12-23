@@ -41,7 +41,7 @@ export async function bankReconciliation(user: SessionUser, query: any) {
   const bmap = new Map(bookings.map((b) => [String(b._id), b]));
   const [accountList, statements] = await Promise.all([
     listPaymentAccounts(),
-    BankStatement.find({ branch: statementBranch(scope), from, to }).lean(),
+    user.role !== "admin" && !statementBranch(scope) ? [] : BankStatement.find({ branch: statementBranch(scope), from, to }).lean(),
   ]);
 
   const accounts = new Map<string, any>();
