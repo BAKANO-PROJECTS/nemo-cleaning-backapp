@@ -61,4 +61,17 @@ const branchSchema = new Schema<IBranch>(
   { timestamps: true, versionKey: false },
 );
 
+// Los nombres operativos cambian sin reescribir sucursales, zonas, slugs ni reservas históricas.
+// Solo las lecturas lean se transforman. Una edición explícita del nombre prevalece.
+function operationalName(branch: { name?: string } | null) {
+  if (branch?.name === "Samborondón") branch.name = "NEMO Samborondón";
+  if (branch?.name === "Vía a la Costa") branch.name = "NEMO Guayaquil";
+}
+branchSchema.post("find", function (branches) {
+  if (this.mongooseOptions().lean) branches.forEach(operationalName);
+});
+branchSchema.post("findOne", function (branch) {
+  if (this.mongooseOptions().lean) operationalName(branch);
+});
+
 export const Branch = mongoose.model<IBranch>("Branch", branchSchema);
