@@ -4,7 +4,7 @@ import * as userService from "../services/user.service";
 import { AuthRequest } from "../types/AuthRequest";
 
 export async function listCustomers(req: AuthRequest, res: Response) {
-  res.json(await customerService.listCustomers(req.query));
+  res.json(await customerService.listCustomers(req.query, req.user!));
 }
 export async function getCustomer(req: AuthRequest, res: Response) {
   res.json(await customerService.getCustomer(String(req.params.id), req.user!));
