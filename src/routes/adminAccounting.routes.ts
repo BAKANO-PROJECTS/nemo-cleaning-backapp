@@ -11,6 +11,7 @@ const finance = express.Router();
 const commercial = express.Router();
 const staff = requireRoles("admin", "manager");
 const admin = requireRoles("admin");
+const banking = requireRoles("admin", "manager", "assistant");
 
 finance.get("/fortnight", admin, c.fortnightReport);
 finance.get("/annual", admin, c.annualStatement);
@@ -41,9 +42,9 @@ finance.delete("/cash/movements/:id", staff, c.deleteMovement);
 
 finance.get("/receivables", staff, c.receivablesAging);
 
-finance.get("/bank", staff, c.bankReconciliation);
-finance.patch("/bank/payments/:id", staff, c.verifyPayment);
-finance.patch("/bank/statement", staff, c.saveStatement);
+finance.get("/bank", banking, c.bankReconciliation);
+finance.patch("/bank/payments/:id", banking, c.verifyPayment);
+finance.patch("/bank/statement", banking, c.saveStatement);
 
 commercial.get("/zones", staff, c.zones);
 commercial.get("/frequency", staff, c.frequency);
