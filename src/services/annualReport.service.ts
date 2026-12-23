@@ -1,4 +1,4 @@
-import { Booking, INACTIVE_STATUSES } from "../models/booking.model";
+import { Booking } from "../models/booking.model";
 import { Expense } from "../models/expense.model";
 import { Payment } from "../models/payment.model";
 import { PayrollEntry } from "../models/payrollEntry.model";
@@ -16,17 +16,20 @@ import { commissionTotalsByMonth } from "./commission.service";
  *   ni propinas (salen de caja pero entraron por cuenta: no son gasto de la empresa) ni
  *   comisiones pagadas (ya están en Comisiones, que sale del FEE).
  *   Comisiones = commissionTotalsByMonth (FEE de operadores + supervisor).
- *   Total gastos = sueldos + variables + fijos + comisiones; Utilidad neta = ventas − total gastos;
+ *   Total gastos = costos directos + sueldos + variables + fijos + comisiones; Utilidad neta = ventas − total gastos;
  *   Margen neto = utilidad / ventas; Gastos/ventas = total gastos / ventas.
  */
 
-// "comisiones" (pagadas desde Pagos por realizar) ya están en Comisiones vía el FEE.
+const DIRECT = ["insumos", "quimicos", "combustible", "transporte"];
+// Los pagos de comisiones ya están en la hoja de comisiones.
 const EXCLUDED = ["anticipos", "propinas", "sueldos", "comisiones"];
 
 interface MonthRow {
   month: number;
   sales: number;
   collected: number;
+  directCosts: number;
+  gross: number;
   salaries: number;
   variable: number;
   fixed: number;
@@ -38,11 +41,12 @@ interface MonthRow {
   payrollLoaded: boolean;
 }
 
-function finish(r: Omit<MonthRow, "totalExpenses" | "net" | "margin" | "expenseRatio">): MonthRow {
-  const totalExpenses = r.salaries + r.variable + r.fixed + r.commissions;
+function finish(r: Omit<MonthRow, "gross" | "totalExpenses" | "net" | "margin" | "expenseRatio">): MonthRow {
+  const totalExpenses = r.directCosts + r.salaries + r.variable + r.fixed + r.commissions;
   const net = r.sales - totalExpenses;
   return {
     ...r,
+    gross: r.sales - r.directCosts,
     totalExpenses,
     net,
     margin: r.sales ? net / r.sales : 0,
@@ -75,7 +79,7 @@ export async function annualStatement(user: SessionUser, query: any) {
   const from = `${year}-01-01`;
   const to = `${year}-12-31`;
   const [bookings, payments, expenses, payroll, comm] = await Promise.all([
-    Booking.find({ ...scope, date: { $gte: from, $lte: to }, status: { $nin: INACTIVE_STATUSES } })
+    Booking.find({ ...scope, date: { $gte: from, $lte: to }, status: "completed" })
       .select("date total")
       .lean(),
     Payment.find({
@@ -98,6 +102,7 @@ export async function annualStatement(user: SessionUser, query: any) {
     month: i + 1,
     sales: 0,
     collected: 0,
+    directCosts: 0,
     salaries: 0,
     variable: 0,
     fixed: 0,
@@ -116,6 +121,7 @@ export async function annualStatement(user: SessionUser, query: any) {
     const row = m(e.date);
     if (e.category === "sueldos") row.salaries += e.amount;
     else if (EXCLUDED.includes(e.category)) continue;
+    else if (DIRECT.includes(e.category)) row.directCosts += e.amount;
     else if (e.kind === "fixed") row.fixed += e.amount;
     else row.variable += e.amount;
   }
@@ -125,6 +131,7 @@ export async function annualStatement(user: SessionUser, query: any) {
     month: 0,
     sales: sum("sales"),
     collected: sum("collected"),
+    directCosts: sum("directCosts"),
     salaries: sum("salaries"),
     variable: sum("variable"),
     fixed: sum("fixed"),
@@ -154,9 +161,9 @@ export async function monthlyDetail(user: SessionUser, query: any) {
   for (const e of expenses.filter((x) => x.category === "sueldos"))
     salaryRows.push({ name: e.description, position: "", amount: e.amount, source: "expense" });
 
-  const group = (kind: "variable" | "fixed") => {
+  const group = (kind: "directCosts" | "variable" | "fixed") => {
     const rows = expenses.filter(
-      (e) => !EXCLUDED.includes(e.category) && (e.kind === "fixed" ? "fixed" : "variable") === kind,
+      (e) => !EXCLUDED.includes(e.category) && (DIRECT.includes(e.category) ? "directCosts" : e.kind === "fixed" ? "fixed" : "variable") === kind,
     );
     const cats = new Map<string, { category: string; amount: number; items: any[] }>();
     for (const e of rows) {
@@ -195,6 +202,7 @@ export async function monthlyDetail(user: SessionUser, query: any) {
       total: salaryTotal,
       rows: salaryRows.map((r) => ({ ...r, share: salaryTotal ? r.amount / salaryTotal : 0 })),
     },
+    directCosts: group("directCosts"),
     variable: group("variable"),
     fixed: group("fixed"),
     // Informativo: lo que no entra al estado de resultados y por qué.
