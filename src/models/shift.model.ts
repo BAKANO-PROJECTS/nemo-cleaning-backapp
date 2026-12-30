@@ -1,7 +1,7 @@
 import mongoose, { Schema, Document, Types } from "mongoose";
 
 /** Hoja "Calendario": ACTIVO / LIBRE / MEDIO DÍA por operador y día. */
-export const SHIFT_STATUSES = ["active", "off", "half"] as const;
+export const SHIFT_STATUSES = ["active", "off", "half", "mechanic", "extra"] as const;
 export type ShiftStatus = (typeof SHIFT_STATUSES)[number];
 
 /** Medio día = solo turnos que empiezan antes de esta hora. */

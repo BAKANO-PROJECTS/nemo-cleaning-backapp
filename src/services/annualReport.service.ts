@@ -6,7 +6,7 @@ import { SessionUser } from "../types/AuthRequest";
 import { dateStrOf, dayRange, monthBounds } from "../utils/date";
 import { monthParam, yearParam } from "../utils/fortnight";
 import { branchFilter } from "../utils/scope";
-import { commissionTotalsByMonth } from "./commission.service";
+import { statementCommissions } from "./commission.service";
 
 /**
  * Estado de resultados (hojas "Resumen Anual" y "Detalle Mensual" del Excel):
@@ -15,7 +15,7 @@ import { commissionTotalsByMonth } from "./commission.service";
  *   Gastos variables / fijos = gastos según su tipo, SIN anticipos (ya están dentro del sueldo)
  *   ni propinas (salen de caja pero entraron por cuenta: no son gasto de la empresa) ni
  *   comisiones pagadas (ya están en Comisiones, que sale del FEE).
- *   Comisiones = commissionTotalsByMonth (FEE de operadores + supervisor).
+ *   Comisiones = registros manuales y comisiones por metas con porcentaje individual.
  *   Total gastos = costos directos + sueldos + variables + fijos + comisiones; Utilidad neta = ventas − total gastos;
  *   Margen neto = utilidad / ventas; Gastos/ventas = total gastos / ventas.
  */
@@ -34,6 +34,7 @@ interface MonthRow {
   variable: number;
   fixed: number;
   commissions: number;
+  extraDays: number;
   totalExpenses: number;
   net: number;
   margin: number;
@@ -42,7 +43,7 @@ interface MonthRow {
 }
 
 function finish(r: Omit<MonthRow, "gross" | "totalExpenses" | "net" | "margin" | "expenseRatio">): MonthRow {
-  const totalExpenses = r.directCosts + r.salaries + r.variable + r.fixed + r.commissions;
+  const totalExpenses = r.directCosts + r.salaries + r.variable + r.fixed + r.commissions + r.extraDays;
   const net = r.sales - totalExpenses;
   return {
     ...r,
@@ -54,26 +55,12 @@ function finish(r: Omit<MonthRow, "gross" | "totalExpenses" | "net" | "margin" |
   };
 }
 
-/** Un solo id de sucursal para la función de comisiones (gerencia "todas" = undefined). */
-function branchId(scope: Record<string, any>): string | undefined {
-  const b = scope.branch;
-  if (!b) return undefined;
-  return b.$in ? undefined : String(b);
-}
-
-async function commissions(year: number, scope: Record<string, any>) {
-  // Manager con varias sucursales: suma la de cada una.
-  if (scope.branch?.$in) {
-    const parts = await Promise.all(
-      (scope.branch.$in as unknown[]).map((id) => commissionTotalsByMonth(year, String(id))),
-    );
-    return Array.from({ length: 12 }, (_, i) => parts.reduce((s, p) => s + (p[i]?.total ?? 0), 0));
-  }
-  const rows = await commissionTotalsByMonth(year, branchId(scope));
-  return Array.from({ length: 12 }, (_, i) => rows.find((r) => r.month === i + 1)?.total ?? 0);
-}
-
 export async function annualStatement(user: SessionUser, query: any) {
+  const { year, months, total } = await statement(user, query);
+  return { year, months, total };
+}
+
+async function statement(user: SessionUser, query: any) {
   const year = yearParam(query?.year);
   const scope = branchFilter(user, query?.branch);
   const from = `${year}-01-01`;
@@ -95,7 +82,7 @@ export async function annualStatement(user: SessionUser, query: any) {
     PayrollEntry.find({ ...scope, month: { $gte: `${year}-01`, $lte: `${year}-12` } })
       .select("month salary")
       .lean(),
-    commissions(year, scope),
+    statementCommissions(user, year, query?.branch),
   ]);
 
   const base = Array.from({ length: 12 }, (_, i) => ({
@@ -106,10 +93,16 @@ export async function annualStatement(user: SessionUser, query: any) {
     salaries: 0,
     variable: 0,
     fixed: 0,
-    commissions: comm[i] ?? 0,
+    commissions: 0,
+    extraDays: 0,
     payrollLoaded: false,
   }));
   const m = (date: string) => base[Number(date.slice(5, 7)) - 1];
+  for (const row of comm) {
+    const period = m(row.month);
+    period.commissions += row.amount;
+    period.extraDays += row.extraAmount;
+  }
   for (const b of bookings) m(b.date).sales += b.total;
   for (const p of payments) m(dateStrOf(new Date(p.paidAt!))).collected += p.amount;
   for (const e of payroll) {
@@ -136,9 +129,10 @@ export async function annualStatement(user: SessionUser, query: any) {
     variable: sum("variable"),
     fixed: sum("fixed"),
     commissions: sum("commissions"),
+    extraDays: sum("extraDays"),
     payrollLoaded: months.some((r) => r.payrollLoaded),
   });
-  return { year, months, total };
+  return { year, months, total, comm };
 }
 
 /** "Detalle Mensual": resumen del mes + detalle de sueldos, gastos variables y fijos con su %. */
@@ -148,7 +142,7 @@ export async function monthlyDetail(user: SessionUser, query: any) {
   const scope = branchFilter(user, query?.branch);
   const { from, to } = monthBounds(month);
   const [annual, payroll, expenses] = await Promise.all([
-    annualStatement(user, { year, branch: query?.branch }),
+    statement(user, { year, branch: query?.branch }),
     PayrollEntry.find({ ...scope, month }).sort({ name: 1 }).lean(),
     Expense.find({ ...scope, date: { $gte: from, $lte: to } })
       .sort({ date: 1 })
@@ -198,6 +192,7 @@ export async function monthlyDetail(user: SessionUser, query: any) {
   return {
     month,
     summary,
+    commissions: annual.comm.filter((r) => r.month === month),
     salaries: {
       total: salaryTotal,
       rows: salaryRows.map((r) => ({ ...r, share: salaryTotal ? r.amount / salaryTotal : 0 })),

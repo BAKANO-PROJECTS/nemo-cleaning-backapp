@@ -1,4 +1,4 @@
-import { isValidObjectId, Types } from "mongoose";
+import { Types } from "mongoose";
 import { CustomError } from "../errors/customError.error";
 import { Booking, INACTIVE_STATUSES } from "../models/booking.model";
 import {
@@ -10,7 +10,8 @@ import {
 import { User } from "../models/user.model";
 import { Branch } from "../models/branch.model";
 import { Goal } from "../models/goal.model";
-import { manualTotalsByMonth } from "./commissionEntry.service";
+import { Shift } from "../models/shift.model";
+import { CommissionEntry } from "../models/commissionEntry.model";
 import { SessionUser } from "../types/AuthRequest";
 import { currentMonth, daysBetween, isValidDate, isValidMonth, monthBounds } from "../utils/date";
 import { assertObjectId, str } from "../utils/http";
@@ -186,21 +187,27 @@ export async function branchPercents(): Promise<{ branch: string; name: string; 
 export async function goalSheet(user: SessionUser, query: any) {
   const month = monthParam(query?.month);
   const branches = scopeBranches(user, query?.branch);
-  const rule = await getRule();
+  const rule = await CommissionRule.findOne({ key: "main" }).select("productionBasis").lean();
+  const basis = rule?.productionBasis ?? "total";
   const { from, to } = monthBounds(month);
-  const [rows, percents, goals] = await Promise.all([
-    productionByDay(from, to, rule.productionBasis),
+  const [rows, percents, goals, extras] = await Promise.all([
+    productionByDay(from, to, basis),
     branchPercents(),
     Goal.find({ month }).lean(),
+    Shift.find({ date: { $gte: from, $lte: to }, status: "extra" }).select("operator date").lean(),
   ]);
   const pct = new Map(percents.map((p) => [p.branch, p]));
-  const goalOf = new Map(goals.map((g) => [String(g.operator), g.amount]));
+  const goalOf = new Map(goals.map((g) => [String(g.operator), g]));
 
   const acc = new Map<string, { total: number; byBranch: Map<string, number> }>();
   for (const r of rows) {
     const a = acc.get(r.operator) ?? { total: 0, byBranch: new Map() };
-    a.total += r.total;
-    for (const [b, v] of r.byBranch) a.byBranch.set(b, (a.byBranch.get(b) ?? 0) + v);
+    const planned = goalOf.get(r.operator)?.commissionPercent != null;
+    const values = planned ? r.completed : r.byBranch;
+    for (const [b, v] of values) {
+      a.total += v;
+      a.byBranch.set(b, (a.byBranch.get(b) ?? 0) + v);
+    }
     acc.set(r.operator, a);
   }
   // Metas puestas para operadores sin producción aún también se muestran.
@@ -213,26 +220,43 @@ export async function goalSheet(user: SessionUser, query: any) {
     .map(([operator, a]) => {
       const p = personMap.get(operator);
       const production = Math.round(a.total);
-      const goal = goalOf.get(operator) ?? null;
+      const plan = goalOf.get(operator);
+      const goal = plan?.amount ?? null;
+      const personal = plan?.commissionPercent ?? null;
+      const home = String(p?.branches?.[0] ?? "");
+      const extraDays = extras.filter((s) => String(s.operator) === operator && plan?.freeDays?.includes(Number(s.date.slice(8)))).length;
+      const extraAmount = !branches.length || branches.includes(home) ? extraDays * (plan?.extraDayAmount ?? 0) : 0;
       const excess = goal === null ? 0 : Math.max(0, production - goal);
-      const parts = [...a.byBranch.entries()]
-        .filter(([b]) => !branches.length || branches.includes(b))
+      // Repartir el total redondeado en centavos, incluso al filtrar una sola sede.
+      let allocated = 0;
+      const parts = [...a.byBranch.entries()].sort(([a], [b]) => a.localeCompare(b))
         .map(([b, v]) => {
           const share = a.total > 0 ? v / a.total : 0;
-          const percent = pct.get(b)?.percent ?? 20;
+          const percent = personal ?? pct.get(b)?.percent ?? 20;
           const branchExcess = excess * share;
-          return { branch: b, name: pct.get(b)?.name ?? "—", production: Math.round(v), excess: Math.round(branchExcess), percent, commission: Math.round((branchExcess * percent) / 100) };
-        });
-      // Sin producción (solo meta) en el alcance: se muestra con su sucursal principal.
+          const previous = allocated;
+          allocated += branchExcess;
+          const commission = personal === null
+            ? Math.round(branchExcess * percent / 100)
+            : Math.round(allocated * percent / 100) - Math.round(previous * percent / 100);
+          return { branch: b, name: pct.get(b)?.name ?? "—", production: Math.round(v), excess: Math.round(branchExcess), percent, commission };
+        })
+        .filter((part) => !branches.length || branches.includes(part.branch));
       if (!parts.length && (!branches.length || (p?.branches ?? []).some((b) => branches.includes(String(b))))) {
-        const b = String(p?.branches?.[0] ?? "");
-        parts.push({ branch: b, name: pct.get(b)?.name ?? "—", production: 0, excess: 0, percent: pct.get(b)?.percent ?? 20, commission: 0 });
+        parts.push({ branch: home, name: pct.get(home)?.name ?? "Sin sede", production: 0, excess: 0, percent: personal ?? pct.get(home)?.percent ?? 20, commission: 0 });
+      }
+      if (extraAmount && !parts.length) {
+        parts.push({ branch: home, name: pct.get(home)?.name ?? "—", production: 0, excess: 0, percent: personal ?? 20, commission: 0 });
       }
       return {
         operator,
         name: p?.name ?? "—",
         color: p?.color ?? "",
         goal,
+        commissionPercent: personal,
+        extraDayAmount: plan?.extraDayAmount ?? null,
+        extraDays: extraAmount ? extraDays : 0,
+        extraAmount,
         production,
         excess,
         progress: goal ? Math.round((production / goal) * 100) : null,
@@ -248,7 +272,7 @@ export async function goalSheet(user: SessionUser, query: any) {
     from,
     to,
     percents,
-    basis: rule.productionBasis,
+    basis,
     items,
     summary: {
       production: items.reduce((s, i) => s + i.production, 0),
@@ -295,18 +319,22 @@ async function productionByDay(from: string, to: string, basis: "total" | "subto
     status: { $nin: INACTIVE_STATUSES },
     "operators.0": { $exists: true },
   })
-    .select("date total subtotal operators branch")
+    .select("date total subtotal operators branch status")
     .lean();
-  const acc = new Map<string, { date: string; operator: string; total: number; byBranch: Map<string, number> }>();
+  const acc = new Map<string, { date: string; operator: string; total: number; byBranch: Map<string, number>; completed: Map<string, number> }>();
   for (const b of bookings) {
     // Dos lavadores en un servicio: el monto se reparte, igual que el reporte de producción.
     const amount = basis === "subtotal" ? (b.subtotal ?? b.total) : b.total;
     const share = amount / b.operators.length;
     for (const op of b.operators) {
       const key = `${b.date}|${String(op)}`;
-      const row = acc.get(key) ?? { date: b.date, operator: String(op), total: 0, byBranch: new Map() };
+      const row = acc.get(key) ?? { date: b.date, operator: String(op), total: 0, byBranch: new Map(), completed: new Map() };
       row.total += share;
       row.byBranch.set(String(b.branch), (row.byBranch.get(String(b.branch)) ?? 0) + share);
+      if (b.status === "completed") {
+        const branch = String(b.branch);
+        row.completed.set(branch, (row.completed.get(branch) ?? 0) + b.total / b.operators.length);
+      }
       acc.set(key, row);
     }
   }
@@ -368,18 +396,27 @@ function scopeBranches(user: SessionUser, requested: unknown): string[] {
   return [String(f.branch)];
 }
 
-/**
- * Totales por mes del año (centavos) para el estado de resultados. Firma acordada con
- * el módulo de finanzas: no cambiarla. Desde 2026-10 devuelve las comisiones MANUALES
- * (hoja "Comisiones" que escribe gerencia, `CommissionEntry`): el FEE calculado de abajo
- * es solo una referencia y no entra a ningún reporte. `supervisor` queda en 0.
- */
-export async function commissionTotalsByMonth(
-  year: number,
-  branchId?: string,
-): Promise<{ month: number; operators: number; supervisor: number; total: number }[]> {
-  const totals = await manualTotalsByMonth(year, branchId && isValidObjectId(branchId) ? branchId : undefined);
-  return totals.map((total, i) => ({ month: i + 1, operators: total, supervisor: 0, total }));
+/** El registro manual de una persona y sede sustituye su comisión calculada.
+ * El día libre trabajado es un pago independiente y se contabiliza una sola vez. */
+export async function statementCommissions(user: SessionUser, year: number, branch?: string) {
+  const period = { $gte: `${year}-01`, $lte: `${year}-12` };
+  const scope = branchFilter(user, branch);
+  const [entries, planned] = await Promise.all([
+    CommissionEntry.find({ ...scope, month: period }).select("month user branch amount name").lean(),
+    Goal.distinct("month", { month: period, commissionPercent: { $exists: true } }),
+  ]);
+  const manual = new Set(entries.filter((e) => e.user).map((e) => `${e.month}|${e.user}|${e.branch}`));
+  const rows = entries.map((e) => ({ month: e.month, name: e.name, amount: e.amount, extraAmount: 0, source: "manual" }));
+  for (const month of planned) {
+    const sheet = await goalSheet(user, { month, branch });
+    for (const item of sheet.items) {
+      if (item.commissionPercent === null) continue;
+      const amount = item.branches.reduce((total, b) =>
+        manual.has(`${month}|${item.operator}|${b.branch}`) ? total : total + b.commission, 0);
+      if (amount || item.extraAmount) rows.push({ month, name: item.name, amount, extraAmount: item.extraAmount, source: "goal" });
+    }
+  }
+  return rows;
 }
 
 /** GET /admin/commissions?month=&branch= — la hoja FEE del mes con totales por quincena. */

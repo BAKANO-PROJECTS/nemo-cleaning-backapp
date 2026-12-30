@@ -21,27 +21,31 @@ export async function monthGoals(user: SessionUser, query: any) {
   const month = monthOf(query?.month);
   const scope = branchFilter(user, query?.branch);
   const { from, to } = monthBounds(month);
+  const goals = await Goal.find({ month }).lean();
+  const goalMap = new Map(goals.map((g) => [String(g.operator), g]));
   const bookings = await Booking.find({ ...scope, date: { $gte: from, $lte: to }, status: { $nin: INACTIVE_STATUSES } })
-    .select("total operators")
+    .select("total operators status")
     .lean();
   const production = new Map<string, number>();
   let company = 0;
   for (const b of bookings) {
     company += b.total;
     const share = b.operators.length ? b.total / b.operators.length : 0;
-    for (const op of b.operators) production.set(String(op), (production.get(String(op)) ?? 0) + share);
+    for (const op of b.operators) {
+      if (goalMap.get(String(op))?.commissionPercent != null && b.status !== "completed") continue;
+      production.set(String(op), (production.get(String(op)) ?? 0) + share);
+    }
   }
   const operators = await User.find({
     $or: [
       { role: "operator", active: true, ...(scope.branch ? { branches: scope.branch } : {}) },
+      { role: "operator", _id: { $in: goals.filter((g) => g.commissionPercent != null).map((g) => g.operator) }, ...(scope.branch ? { branches: scope.branch } : {}) },
       { _id: { $in: [...production.keys()].map((id) => new Types.ObjectId(id)) } },
     ],
   })
-    .select("name color position")
+    .select("name color position active branches")
     .sort({ name: 1 })
     .lean();
-  const goals = await Goal.find({ month, operator: { $in: operators.map((o) => o._id) } }).lean();
-  const goalMap = new Map(goals.map((g) => [String(g.operator), g]));
   const inProgress = month >= currentMonth();
 
   const items = operators.map((o) => {
@@ -60,6 +64,10 @@ export async function monthGoals(user: SessionUser, query: any) {
       diff: goal ? prod - goal : 0,
       status,
       notes: goalMap.get(id)?.notes ?? "",
+      commissionPercent: goalMap.get(id)?.commissionPercent ?? null,
+      extraDayAmount: goalMap.get(id)?.extraDayAmount ?? null,
+      active: o.active,
+      assigned: !!o.branches?.length,
     };
   });
   const withGoal = items.filter((i) => i.goal > 0);
@@ -91,6 +99,8 @@ export async function saveGoal(user: SessionUser, body: any) {
   if (user.role !== "admin" && !(person.branches ?? []).some((b) => user.branches.includes(String(b))))
     throw new CustomError("No tienes acceso a este operador", 403);
   if (!amount) {
+    if (await Goal.exists({ operator, month, commissionPercent: { $exists: true } }))
+      throw new CustomError("La programación del mes requiere una meta positiva", 400);
     await Goal.deleteOne({ operator, month });
     return { ok: true };
   }

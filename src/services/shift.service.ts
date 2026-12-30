@@ -2,6 +2,7 @@ import { isValidObjectId, Types } from "mongoose";
 import { CustomError } from "../errors/customError.error";
 import { HALF_DAY_UNTIL, SHIFT_STATUSES, Shift, ShiftStatus } from "../models/shift.model";
 import { User } from "../models/user.model";
+import { Goal } from "../models/goal.model";
 import { SessionUser } from "../types/AuthRequest";
 import { currentMonth, daysBetween, isValidDate, isValidMonth, monthBounds, weekDayOf } from "../utils/date";
 import { actor, branchFilter } from "../utils/scope";
@@ -11,9 +12,14 @@ import { actor, branchFilter } from "../utils/scope";
  * Sin registro = ACTIVO, así la agenda sigue funcionando aunque no se llene el mes.
  */
 
-function scopeOperators(user: SessionUser, branch: unknown) {
+async function scopeOperators(user: SessionUser, branch: unknown, month: string) {
   const scope = branchFilter(user, branch);
-  return { role: "operator", active: true, ...(scope.branch ? { branches: scope.branch } : {}) };
+  const scheduled = await Goal.distinct("operator", { month, commissionPercent: { $exists: true } });
+  return {
+    role: "operator",
+    $or: [{ active: true }, { _id: { $in: scheduled } }],
+    ...(scope.branch ? { branches: scope.branch } : {}),
+  };
 }
 
 /** GET /admin/shifts?month=&branch= */
@@ -21,14 +27,17 @@ export async function monthShifts(user: SessionUser, query: any) {
   const month = query?.month ? String(query.month) : currentMonth();
   if (!isValidMonth(month)) throw new CustomError("El mes debe tener el formato YYYY-MM", 400);
   const { from, to } = monthBounds(month);
-  const operators = await User.find(scopeOperators(user, query?.branch))
-    .select("name color branches position")
+  const operators = await User.find(await scopeOperators(user, query?.branch, month))
+    .select("name color branches position active")
     .sort({ name: 1 })
     .lean();
-  const shifts = await Shift.find({
-    operator: { $in: operators.map((o) => o._id) },
+  const ids = operators.map((o) => o._id);
+  const [shifts, plans] = await Promise.all([Shift.find({
+    operator: { $in: ids },
     date: { $gte: from, $lte: to },
-  }).lean();
+  }).lean(), Goal.find({ month, operator: { $in: ids }, commissionPercent: { $exists: true } })
+    .select("operator freeDays extraDayAmount").lean()]);
+  const planOf = new Map(plans.map((p) => [String(p.operator), p]));
   const cells: Record<string, Record<string, ShiftStatus>> = {};
   for (const s of shifts) {
     const op = String(s.operator);
@@ -42,6 +51,9 @@ export async function monthShifts(user: SessionUser, query: any) {
       name: o.name,
       color: o.color,
       position: o.position ?? "",
+      active: o.active,
+      freeDays: planOf.get(String(o._id))?.freeDays ?? [],
+      extraDayAmount: planOf.get(String(o._id))?.extraDayAmount ?? null,
       branches: (o.branches ?? []).map(String),
     })),
     cells,
@@ -53,8 +65,16 @@ export async function saveShifts(user: SessionUser, body: any) {
   const changes = Array.isArray(body?.changes) ? body.changes : [];
   if (!changes.length) throw new CustomError("No hay cambios para guardar", 400);
   if (changes.length > 1000) throw new CustomError("Demasiados cambios a la vez", 400);
-  const allowed = await User.find(scopeOperators(user, undefined)).select("_id").lean();
+  const scope = branchFilter(user, undefined);
+  const allowed = await User.find({ role: "operator", active: true, ...(scope.branch ? { branches: scope.branch } : {}) }).select("_id").lean();
   const allowedIds = new Set(allowed.map((u) => String(u._id)));
+  const extras = changes.filter((c: any) => c?.status === "extra" && isValidDate(c.date) && allowedIds.has(String(c.operator)));
+  const plans = extras.length ? await Goal.find({
+    month: { $in: extras.map((c: any) => c.date.slice(0, 7)) },
+    operator: { $in: extras.map((c: any) => c.operator) },
+    extraDayAmount: { $gt: 0 },
+  }).lean() : [];
+  const payableDays = new Set(plans.flatMap((p) => (p.freeDays ?? []).map((day) => `${p.operator}|${p.month}-${String(day).padStart(2, "0")}`)));
   const by = actor(user);
   const ops = changes.map((c: any) => {
     const operator = String(c?.operator ?? "");
@@ -63,6 +83,8 @@ export async function saveShifts(user: SessionUser, body: any) {
     if (!isValidDate(c?.date)) throw new CustomError("Fecha inválida en los turnos", 400);
     if (!(SHIFT_STATUSES as readonly string[]).includes(String(c?.status)))
       throw new CustomError("Estado de turno inválido", 400);
+    if (c.status === "extra" && !payableDays.has(`${operator}|${c.date}`))
+      throw new CustomError("El pago adicional solo aplica a días libres programados con tarifa", 400);
     return {
       updateOne: {
         filter: { operator: new Types.ObjectId(operator), date: c.date },
@@ -83,7 +105,7 @@ export async function capacityFor(branchId: Types.ObjectId | string, date: strin
   const operators = await User.find({ role: "operator", active: true, branches: branchId }).select("_id").lean();
   if (!operators.length) return () => 1;
   const shifts = await Shift.find({ operator: { $in: operators.map((o) => o._id) }, date }).select("status").lean();
-  const off = shifts.filter((s) => s.status === "off").length;
+  const off = shifts.filter((s) => s.status === "off" || s.status === "mechanic").length;
   const half = shifts.filter((s) => s.status === "half").length;
   const full = operators.length - off - half;
   return (time: string) => full + (time < HALF_DAY_UNTIL ? half : 0);

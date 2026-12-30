@@ -6,6 +6,10 @@ export interface IGoal extends Document {
   month: string;
   amount: number;
   notes: string;
+  /** Parámetros individuales del mes. Las metas anteriores conservan el % por sede. */
+  commissionPercent?: number;
+  extraDayAmount?: number | null;
+  freeDays?: number[];
 }
 
 const goalSchema = new Schema<IGoal>(
@@ -14,6 +18,9 @@ const goalSchema = new Schema<IGoal>(
     month: { type: String, required: true },
     amount: { type: Number, required: true, min: 0 },
     notes: { type: String, default: "" },
+    commissionPercent: { type: Number, min: 0, max: 100 },
+    extraDayAmount: { type: Number, min: 0 },
+    freeDays: { type: [Number], default: undefined },
   },
   { timestamps: true, versionKey: false },
 );

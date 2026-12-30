@@ -100,4 +100,42 @@ test("Roles, sucursales, despachos y estado mensual", { skip: !process.env.NEMO_
   assert.equal(monthly.summary.gross, 1500);
   assert.equal(monthly.summary.net, 1250);
   assert.equal((await request("admin", "admin/finance/annual?year=2025&branch=" + b.id)).total.sales, 0);
+
+  const { Goal } = require("../dist/models/goal.model");
+  const worker = await User.create({ name: "Operador", role: "operator", branches: [a.id, b.id] });
+  const month = "2027-01";
+  await Goal.create({ month, operator: worker.id, amount: 172800, commissionPercent: 20, extraDayAmount: 2500, freeDays: [2] });
+  const shift = (day, status, expected = 200) => request("admin", "admin/shifts", expected,
+    { changes: [{ operator: worker.id, date: month + "-" + day, status }] }, "PUT");
+  await shift("03", "mechanic");
+  await shift("03", "extra", 400);
+  await shift("02", "extra");
+  const sheet = async () => (await request("admin", "admin/commissions/goal-sheet?month=" + month)).items.find((r) => r.operator === worker.id);
+  const service = (branch, total, status = "completed") => Booking.create({
+    code: randomUUID(), accessToken: randomUUID(), customer: new mongoose.Types.ObjectId(),
+    branch, date: month + "-05", time: "09:00", startAt: new Date(month + "-05"), paymentMethod: "cash",
+    status, total, operators: [worker.id],
+  });
+  await service(a.id, 100000);
+  assert.equal((await sheet()).commission, 0);
+  await service(b.id, 72800);
+  await service(a.id, 20000, "confirmed");
+  assert.equal((await sheet()).commission, 0);
+  await service(b.id, 10001);
+  const result = await sheet();
+  assert.equal(result.commission, 2000);
+  assert.equal(result.extraAmount, 2500);
+  const january = async () => (await request("admin", "admin/finance/monthly?month=" + month)).summary;
+  assert.equal((await january()).net, 182801 - 2000 - 2500);
+  const totals = await Promise.all([a, b].map(async (branch) =>
+    (await request("admin", "admin/finance/annual?year=2027&branch=" + branch.id)).total));
+  assert.equal(totals[0].commissions + totals[1].commissions, 2000);
+  assert.equal(totals[0].extraDays + totals[1].extraDays, 2500);
+  for (const part of result.branches) {
+    await request("admin", "admin/commissions/entries", 200,
+      { user: worker.id, month, amount: part.commission, branch: part.branch }, "PUT");
+  }
+  assert.equal((await january()).commissions, 2000);
+  await shift("02", "off");
+  assert.equal((await january()).extraDays, 0);
 });
