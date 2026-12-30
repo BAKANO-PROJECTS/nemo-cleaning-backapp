@@ -200,6 +200,11 @@ export async function updateUser(id: string, body: any, current: SessionUser) {
   checkAssignments(user.role, user.branches);
   if (!user.email && user.role !== "operator")
     throw new CustomError("Este rol necesita correo para entrar", 400);
+  // Alta de acceso en una sola escritura, incluso para fichas sin correo previo.
+  if (body?.password !== undefined) {
+    if (!user.email) throw new CustomError("Ingresa el correo con el que accederá al panel", 400);
+    user.password = hashPassword(checkPassword(body.password));
+  }
   await user.save();
   return serializeUser(user);
 }
