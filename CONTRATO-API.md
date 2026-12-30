@@ -13,6 +13,10 @@ Los roles se asignan desde **Personal** con correo y una o más sucursales. No s
 **Sucursales.** Se conservan las referencias de las reservas y los identificadores `samborondon` y `via-a-la-costa`.
 Los nombres operativos se muestran como NEMO Samborondón y NEMO Guayaquil.
 
+**Acceso del personal.** Solo Gerencia puede enviar `PATCH /users/:id` con `email` y `password` en la misma petición.
+La contraseña es opcional y requiere un correo registrado. Si se omite, se conserva la clave actual.
+La respuesta indica `hasPassword` al cambiar la contraseña. Nunca devuelve la clave ni su hash.
+
 **Despachos.** `POST /supplies` recibe `branch`, `date` (AAAA-MM-DD de Ecuador), `item`, `quantity`
 (positiva, hasta 3 decimales), `unit`, `recipient` y `note` opcional. Devuelve `{ _id }` con 201.
 `GET /supplies?month=AAAA-MM&branch=ID` devuelve `{ month, items, totals }`. Sin sucursal, suma las permitidas.
